@@ -1,0 +1,352 @@
+// TC Evaluation System – final design (agreed 4 Dec 2026).
+// Departments (Service, Technician…) each have their own modules, job types, report deadline and
+// score points (Criterion). Roles and permissions are data: an Admin manages them in Settings.
+// Only a new module needs code.
+
+generator client {
+  provider   = "prisma-client-js"
+  // "binary" runs the query engine as its own process. Needed on Windows ARM64,
+  // where Prisma has no in-process (library) engine. Safe to remove on x64 machines.
+  engineType = "binary"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/* ---------- 1. Organisation and access ---------- */
+
+model Department {
+  id             String          @id @default(cuid())
+  name           String          @unique
+  reportDeadline String          @default("21:00") // daily report sent after this (local time) = Late
+  active         Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+  modules        DeptModule[] // no longer used (access is set per department in RolePermission); remove in the next table update
+  permissions    RolePermission[]
+  staff          Staff[]
+  userRoles      UserRole[]
+  jobTypes       JobType[]
+  criteria       Criterion[]
+  topics         Topic[]
+}
+
+/// Which modules a department uses. The list of modules itself is fixed in code (src/lib/modules.ts).
+model DeptModule {
+  departmentId String
+  module       String
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+
+  @@id([departmentId, module])
+}
+
+model Role {
+  id          String           @id @default(cuid())
+  name        String           @unique
+  isSystem    Boolean          @default(false) // Admin, Supervisor, Staff: can't be deleted
+  createdAt   DateTime         @default(now())
+  permissions RolePermission[]
+  userRoles   UserRole[]
+}
+
+/// One tick in the role grid: in this department, this role may do `action` (view | edit | approve | manage) in `module`.
+/// Each department has its own ticks for each role (Setup → Roles → pick a role → pick a department).
+model RolePermission {
+  roleId       String
+  departmentId String
+  module       String
+  action       String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, departmentId, module, action])
+}
+
+/// Login only. What the person may do comes from their UserRole rows.
+model User {
+  id           String     @id @default(cuid())
+  email        String     @unique // sign-in, saved in lowercase
+  name         String
+  passwordHash String
+  staffId      String?    @unique
+  staff        Staff?     @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  active       Boolean    @default(true)
+  failedLogins Int        @default(0) // wrong passwords in a row; 5 locks the account
+  lockedAt     DateTime?  // set when locked; an Admin unlocks it (or resets the password)
+  createdAt    DateTime   @default(now())
+  roles        UserRole[]
+  sessions     Session[]
+}
+
+/// Who has which role, for which department (empty = all departments). One person can have several.
+model UserRole {
+  id           String      @id @default(cuid())
+  userId       String
+  roleId       String
+  departmentId String?
+  user         User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role         Role        @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  department   Department? @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, roleId, departmentId])
+}
+
+/// Signed-in session. `id` is the SHA-256 of the cookie token, so a leaked database can't be used to sign in.
+model Session {
+  id        String   @id
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+/* ---------- 2. People ---------- */
+
+model Staff {
+  id           String               @id @default(cuid())
+  name         String
+  departmentId String
+  department   Department           @relation(fields: [departmentId], references: [id])
+  active       Boolean              @default(true)
+  createdAt    DateTime             @default(now())
+  attendances  TrainingAttendance[]
+  answers      Answer[]
+  quizzes      QuizAssignment[]
+  reports      DailyReport[]
+  daysOff      DayOff[]
+  weeklyScores WeeklyScore[]
+  evaluations  MonthlyEvaluation[]
+  user         User?
+}
+
+/* ---------- 3. Training and quizzes ---------- */
+
+model Topic {
+  id           String           @id @default(cuid())
+  name         String           @unique
+  departmentId String?          // empty = shared by all departments
+  department   Department?      @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  createdAt    DateTime         @default(now())
+  questions    Question[]
+  trainings    Training[]
+  quizzes      QuizAssignment[]
+}
+
+model Question {
+  id           String   @id @default(cuid())
+  topicId      String
+  topic        Topic    @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  text         String
+  optionA      String
+  optionB      String   @default("")
+  optionC      String   @default("")
+  optionD      String   @default("")
+  correctIndex Int      // 0 = A … 3 = D
+  createdAt    DateTime @default(now())
+  answers      Answer[]
+}
+
+model Training {
+  id          String               @id @default(cuid())
+  topicId     String
+  topic       Topic                @relation(fields: [topicId], references: [id])
+  date        DateTime
+  trainer     String
+  createdAt   DateTime             @default(now())
+  attendances TrainingAttendance[]
+  answers     Answer[]
+}
+
+model TrainingAttendance {
+  trainingId String
+  staffId    String
+  attended   Boolean  @default(true)
+  training   Training @relation(fields: [trainingId], references: [id], onDelete: Cascade)
+  staff      Staff    @relation(fields: [staffId], references: [id], onDelete: Cascade)
+
+  @@id([trainingId, staffId])
+}
+
+model QuizAssignment {
+  id         String    @id @default(cuid())
+  topicId    String
+  staffId    String
+  dueDate    DateTime
+  sentAt     DateTime  @default(now())
+  answeredAt DateTime?
+  score      Int?
+  total      Int?
+  topic      Topic     @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  staff      Staff     @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  answers    Answer[]
+}
+
+model Answer {
+  id         String          @id @default(cuid())
+  staffId    String
+  questionId String
+  trainingId String?
+  quizId     String?
+  chosen     Int?            // option picked in an online quiz
+  correct    Boolean
+  createdAt  DateTime        @default(now())
+  staff      Staff           @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  question   Question        @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  training   Training?       @relation(fields: [trainingId], references: [id], onDelete: Cascade)
+  quiz       QuizAssignment? @relation(fields: [quizId], references: [id], onDelete: Cascade)
+
+  @@unique([staffId, questionId, trainingId])
+}
+
+/* ---------- 4. Daily report and KPI ---------- */
+
+/// One per person per day. Holds the day's count: correctedCount (by a supervisor) wins over doneCount.
+/// submittedAt is empty when the supervisor entered a count without a report.
+model DailyReport {
+  id              String            @id @default(cuid())
+  staffId         String
+  date            DateTime          // the work day, 00:00 UTC of the local calendar day
+  note            String            @default("")
+  submittedAt     DateTime?         // first time the staff member sent it (decides late or on time)
+  doneCount       Int               @default(0)
+  correctedCount  Int?
+  correctedBy     String?
+  correctedReason String?
+  updatedAt       DateTime          @updatedAt
+  staff           Staff             @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  items           DailyReportItem[]
+
+  @@unique([staffId, date])
+}
+
+model DailyReportItem {
+  id        String      @id @default(cuid())
+  reportId  String
+  position  Int
+  customer  String
+  area      String      @default("")
+  jobTypeId String
+  done      Boolean
+  note      String      @default("")
+  report    DailyReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+  jobType   JobType     @relation(fields: [jobTypeId], references: [id])
+
+  @@index([reportId])
+}
+
+model JobType {
+  id           String            @id @default(cuid())
+  departmentId String
+  name         String
+  active       Boolean           @default(true)
+  department   Department        @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  items        DailyReportItem[]
+
+  @@unique([departmentId, name])
+}
+
+/// Leave for one person (staffId set) or a holiday for everyone (staffId empty). Not counted for the KPI.
+model DayOff {
+  id        String   @id @default(cuid())
+  date      DateTime
+  staffId   String?
+  staff     Staff?   @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  reason    String   @default("")
+  byName    String   @default("")
+  createdAt DateTime @default(now())
+
+  @@index([date])
+  @@index([staffId, date])
+}
+
+/* ---------- 5. Score ---------- */
+
+/// One score point of a department, e.g. Dress (weekly check), Training (quiz), Daily KPI.
+/// config is JSON: dailyKpi {target, lowDayBelow} · quiz {passPct}.
+model Criterion {
+  id           String            @id @default(cuid())
+  departmentId String
+  name         String
+  type         String            // weeklyCheck | quiz | dailyKpi | monthlyCheck
+  weight       Int               // % of the final score; a department's active points add up to 100
+  config       String            @default("{}")
+  hint         String            @default("")
+  position     Int               @default(0)
+  active       Boolean           @default(true)
+  department   Department        @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  weeklyScores WeeklyScore[]
+  scores       EvaluationScore[]
+}
+
+model WeeklyScore {
+  id          String    @id @default(cuid())
+  staffId     String
+  criterionId String
+  weekStart   DateTime  // Monday, 00:00 UTC
+  month       String    // "2026-12" = month of the week's Saturday
+  score       Int       // 1–5
+  comment     String    @default("")
+  byUserId    String?
+  updatedAt   DateTime  @updatedAt
+  staff       Staff     @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  criterion   Criterion @relation(fields: [criterionId], references: [id], onDelete: Cascade)
+
+  @@unique([staffId, criterionId, weekStart])
+  @@index([month])
+}
+
+model MonthlyEvaluation {
+  id            String            @id @default(cuid())
+  staffId       String
+  month         String            // "2026-12"
+  final         Int?              // 0–100, saved when sent
+  comment       String            @default("")
+  status        String            @default("DRAFT") // DRAFT | SENT | SIGNED | REVIEW_REQUESTED | REOPENED
+  reviewComment String?
+  reviewAt      DateTime?
+  reviewReply   String?
+  updatedAt     DateTime          @updatedAt
+  staff         Staff             @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  scores        EvaluationScore[]
+  logs          EvaluationLog[]
+
+  @@unique([staffId, month])
+}
+
+/// The month's points, one row each. Saved when the month is sent; a monthlyCheck point is entered here directly.
+model EvaluationScore {
+  evaluationId String
+  criterionId  String
+  score        Float?
+  detail       String            @default("")
+  evaluation   MonthlyEvaluation @relation(fields: [evaluationId], references: [id], onDelete: Cascade)
+  criterion    Criterion         @relation(fields: [criterionId], references: [id], onDelete: Cascade)
+
+  @@id([evaluationId, criterionId])
+}
+
+/// Every step of a month's evaluation, kept for history: sent, signed, review requested, replied, reopened.
+model EvaluationLog {
+  id           String            @id @default(cuid())
+  evaluationId String
+  action       String            // SENT | SENT_AGAIN | SIGNED | REVIEW_REQUESTED | REPLIED | REOPENED
+  byName       String
+  byRole       String
+  reason       String?
+  before       String?           // JSON snapshot of the points before the step
+  after        String?           // JSON snapshot after
+  createdAt    DateTime          @default(now())
+  evaluation   MonthlyEvaluation @relation(fields: [evaluationId], references: [id], onDelete: Cascade)
+
+  @@index([evaluationId])
+}
+
+/* ---------- 6. Settings ---------- */
+
+/// App-wide values only. Rules now live on Department and Criterion.
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
